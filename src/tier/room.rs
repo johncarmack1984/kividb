@@ -48,6 +48,12 @@ impl Room {
         self.loading.load(Relaxed)
     }
 
+    /// More is taken than there is, as after a load that went past it: what files
+    /// take is to come back then, and not to be used.
+    pub fn is_exceeded(&self) -> bool {
+        !self.is_loading() && *self.taken.lock() > self.most
+    }
+
     #[cfg(test)]
     pub fn most(&self) -> u64 {
         self.most

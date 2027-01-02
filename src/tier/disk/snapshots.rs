@@ -338,7 +338,7 @@ impl Restart for DiskStore {
             let number = segment.header.number;
             let room = segment.end - segment.header.region;
             longest = longest.max(room.saturating_sub(RECORD_OVERHEAD));
-            let file = SegmentFile::new(segment.header, segment.file, charge);
+            let file = SegmentFile::found(segment.header, segment.file, charge);
             let segment = records.segments.add_recovered(file, segment.end)?;
             found.segments.insert(number, segment);
         }
@@ -409,6 +409,8 @@ impl Restart for DiskStore {
 
     fn started(&self) {
         self.records.room.set_loading(false);
+        // The files kept meanwhile go, if the load went past the bound.
+        self.records.wake_remover();
     }
 }
 
@@ -417,13 +419,14 @@ mod tests {
     use super::*;
     use crate::tier::identity::tests::{at_each_step, with_failing};
     use crate::tier::reads::ReadLimits;
+    use crate::tier::segment::Spare;
     use crate::tier::{Record, TierStats};
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::io::ErrorKind::{InvalidData, NotFound, StorageFull};
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{FileExt, MetadataExt};
     use std::path::Path;
     use std::process::Command;
     use std::time::Duration;
@@ -434,6 +437,7 @@ mod tests {
         batch_len: 256,
         align: 64,
         most_disk_bytes: 1 << 20,
+        spare_files: 0,
         reads: ReadLimits {
             threads: 4,
             admitted: 4,
@@ -1359,22 +1363,284 @@ mod tests {
         );
     }
 
+    const WITH_SPARES: Options = Options {
+        spare_files: 2,
+        ..SMALL
+    };
+
+    /// A store whose next segment is made by the test: nobody else takes a spare.
+    fn with_a_spare(path: &Path) -> (DiskStore, Spare, [Named; 2], SnapshotId) {
+        let dir = TierDir::create(path).unwrap();
+        let store = DiskStore::new(dir, WITH_SPARES, |_| true).unwrap();
+        let [a, b, c] = [1, 2, 3].map(|key| append(&store, key, ALONE));
+        let (first, at) = publish(&store, &[a, c]);
+        store.installed(first);
+        let named = [(a, at[0], 1, ALONE), (c, at[1], 3, ALONE)];
+        let making = store.records.making.lock();
+        store.release(b, ALONE);
+        let mut spare = None;
+        until("it is kept", || {
+            store.records.remove_empty();
+            spare = store.records.segments.take_spare();
+            spare.is_some()
+        });
+        drop(making);
+        (store, spare.unwrap(), named, first)
+    }
+
+    #[test]
+    fn files_of_empty_segments_are_used_again() {
+        let used = files_of_60_segments(WITH_SPARES);
+        assert!(used < 30, "{used} files for 60 segments");
+        assert_eq!(files_of_60_segments(SMALL), 60, "each has its own");
+    }
+
+    fn files_of_60_segments(options: Options) -> usize {
+        let path = tempfile::tempdir().unwrap();
+        let dir = TierDir::create(path.path()).unwrap();
+        let store = DiskStore::new(dir, options, |_| true).unwrap();
+        // Each is kept open here: a file that is gone could give its inode's number to
+        // the next one otherwise.
+        let mut files: BTreeMap<u64, fs::File> = BTreeMap::new();
+        let mut segments = BTreeSet::new();
+        let mut last = None;
+        for key in 0..60 {
+            let id = append(&store, key, ALONE);
+            check(&store, id, key, ALONE);
+            let (segment, _) = store.records.hold(id).unwrap();
+            assert!(segments.insert(segment.header().number), "numbers are new");
+            let name = format!("seg-{}.dat", segment.header().number);
+            let file = fs::File::open(path.path().join(name)).unwrap();
+            files.insert(file.metadata().unwrap().ino(), file);
+            drop(segment);
+            if let Some(id) = last.replace(id) {
+                store.release(id, ALONE);
+                // By the thread that removes.
+                until("it is kept or used", || names(path.path()).len() <= 5);
+            }
+        }
+        counts_its_files(&store, path.path(), "its files");
+        store.release(last.unwrap(), ALONE);
+        store.records.use_segment(None);
+        // The two, and the one made ahead of time.
+        until("the others go", || names(path.path()).len() <= 3);
+        counts_its_files(&store, path.path(), "each by its length");
+        drop(store);
+        // None of them is a start's.
+        let store = start_with(path.path(), options, None).unwrap();
+        bind_all(&store, &[]);
+        assert!(names(path.path()).is_empty());
+        files.len()
+    }
+
+    /// A start opens its segments to be read, and they can be of another length.
+    #[test]
+    fn a_file_that_a_start_found_is_not_used_again() {
+        let path = tempfile::tempdir().unwrap();
+        let store = create(path.path());
+        let a = append(&store, 1, ALONE);
+        let (first, at) = publish(&store, &[a]);
+        drop(store);
+        let store = start_with(path.path(), WITH_SPARES, Some(first)).unwrap();
+        bind_all(&store, &[(a, at[0], 1, ALONE)]);
+        let (second, _) = publish(&store, &[]);
+        store.installed(second);
+        store.release(a, ALONE);
+        let name = path.path().join(format!("seg-{}.dat", at[0].segment));
+        until("it goes", || !name.exists());
+        for key in 2..8 {
+            append(&store, key, ALONE);
+        }
+    }
+
+    /// At the bound a file that is kept is what the next segment is made in.
+    #[test]
+    fn spares_take_no_room_from_what_needs_it() {
+        let path = tempfile::tempdir().unwrap();
+        let options = Options {
+            most_disk_bytes: 3 * 1024,
+            ..WITH_SPARES
+        };
+        let dir = TierDir::create(path.path()).unwrap();
+        let store = DiskStore::new(dir, options, |_| true).unwrap();
+        for round in 0..20 {
+            let ids = [0, 1, 2].map(|key| append(&store, round * 3 + key, ALONE));
+            let full = try_append(&store, 99, ALONE).unwrap_err();
+            assert_eq!(full.kind(), StorageFull);
+            for (id, key) in ids.into_iter().zip(round * 3..) {
+                check(&store, id, key, ALONE);
+                store.release(id, ALONE);
+            }
+        }
+        assert!(store.stats().disk_bytes <= 3 * 1024);
+    }
+
+    /// A load ends above the bound. Nothing more goes to disk until enough came back,
+    /// though files of empty segments are there: they go, and none is kept. Below the
+    /// bound they are kept again.
+    #[test]
+    fn no_file_is_used_again_above_the_bound() {
+        let path = tempfile::tempdir().unwrap();
+        let options = Options {
+            most_disk_bytes: 6 * 1024,
+            ..WITH_SPARES
+        };
+        let dir = TierDir::create(path.path()).unwrap();
+        let store = DiskStore::new(dir, options, |_| true).unwrap();
+        store.loading();
+        let mut ids: Vec<_> = (0..12).map(|key| append(&store, key, ALONE)).collect();
+        // Kept during the load, as below the bound.
+        for id in ids.drain(..2) {
+            store.release(id, ALONE);
+        }
+        until("they are kept or used", || names(path.path()).len() <= 13);
+        store.started();
+        let taken = || store.records.room.taken();
+        assert!(taken() > 6 * 1024);
+        let mut went = 0;
+        while taken() > 6 * 1024 {
+            store.release(ids.remove(0), ALONE);
+            store.records.remove_empty();
+            if taken() <= 6 * 1024 {
+                break;
+            }
+            assert!(store.records.segments.take_spare().is_none());
+            // Each of these needs a segment.
+            match try_append(&store, 99, ALONE) {
+                Ok(id) => {
+                    went += 1;
+                    ids.push(id);
+                }
+                Err(e) => assert_eq!(e.kind(), StorageFull),
+            }
+        }
+        assert!(
+            went <= 1,
+            "{went} went, and one segment was made ahead of time"
+        );
+        counts_its_files(&store, path.path(), "its files");
+        for id in ids {
+            store.release(id, ALONE);
+        }
+        for key in 100..110 {
+            store.release(append(&store, key, ALONE), ALONE);
+        }
+        assert!(taken() <= 6 * 1024);
+        store.records.use_segment(None);
+        until("one is kept", || {
+            store.records.remove_empty();
+            let making = store.records.making.lock();
+            let spare = store.records.segments.take_spare();
+            drop(making);
+            spare.is_some()
+        });
+    }
+
+    /// A write that the disk did not keep, though it said so, leaves what the segment
+    /// before had there: a record of the same key, database and length.
+    #[test]
+    fn a_record_left_from_before_is_not_one_of_the_next_segment() {
+        let path = tempfile::tempdir().unwrap();
+        let (store, spare, ..) = with_a_spare(path.path());
+        let old = {
+            let mut bytes = vec![0; 1024];
+            spare.file.read_exact_at(&mut bytes, 0).unwrap();
+            bytes
+        };
+        let segment = store.records.make_segment_in(spare).unwrap();
+        let name = format!("seg-{}.dat", segment.header().number);
+        store.records.use_segment(Some(segment));
+        // As the one that was there: key 2.
+        let id = append(&store, 2, ALONE);
+        check(&store, id, 2, ALONE);
+        let file = fs::File::options().write(true).open(path.path().join(name));
+        file.unwrap().write_all_at(&old[64..], 64).unwrap();
+        let read = store.read_now(store.pin(id, expect(2, ALONE)), Instant::now());
+        assert_eq!(read.unwrap_err().kind(), InvalidData);
+    }
+
+    /// The process ends at each step of it, and after it with a record in the new
+    /// segment that no snapshot names.
+    #[test]
+    fn a_start_after_a_crash_while_a_file_is_used_again() {
+        let path = tempfile::tempdir().unwrap();
+        let (store, spare, named, first) = with_a_spare(path.path());
+        let images = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (take, of) = (images.clone(), path.path().to_owned());
+        let hook = move |step| take.borrow_mut().push((step, image(&of, true)));
+        let segment = at_each_step(hook, || store.records.make_segment_in(spare)).unwrap();
+        store.records.use_segment(Some(segment));
+        append(&store, 4, ALONE);
+        images.borrow_mut().push(("used", image(path.path(), true)));
+        let steps: Vec<_> = images.borrow().iter().map(|(step, _)| *step).collect();
+        let all = [
+            "reuse take",
+            "reuse write",
+            "reuse sync",
+            "reuse rename",
+            "reuse sync dir",
+            "used",
+        ];
+        assert_eq!(steps, all);
+        for (step, image) in images.borrow().iter() {
+            let before = names(image.path());
+            assert!(before.len() >= 4, "{step}: {before:?}");
+            let store = start_with(image.path(), WITH_SPARES, Some(first)).unwrap();
+            bind_all(&store, &named);
+            until(step, || names(image.path()).len() == 3);
+            counts_its_files(&store, image.path(), step);
+            let id = append(&store, 5, ALONE);
+            let (segment, _) = store.records.hold(id).unwrap();
+            assert!(segment.header().number >= 1024, "{step}");
+        }
+    }
+
+    /// A step fails: no segment, and no file that nobody counts.
+    #[test]
+    fn a_file_that_cannot_be_used_again_goes() {
+        for step in [
+            "reuse take",
+            "reuse write",
+            "reuse sync",
+            "reuse rename",
+            "reuse sync dir",
+        ] {
+            for second in [step, "segment unlink"] {
+                let path = tempfile::tempdir().unwrap();
+                let (store, spare, named, _) = with_a_spare(path.path());
+                let made = with_failing([step, second], || store.records.make_segment_in(spare));
+                assert_eq!(made.err().unwrap().to_string(), step);
+                until(step, || !store.records.segments.has_leftovers());
+                counts_its_files(&store, path.path(), step);
+                for (id, _, key, len) in named {
+                    check(&store, id, key, len);
+                }
+                check(&store, append(&store, 6, ALONE), 6, ALONE);
+            }
+        }
+    }
+
     /// Random calls against the plain rules, with ends of the process among them.
     #[test]
     fn it_does_as_its_model() {
         for seed in 0..10 {
-            model(seed);
+            let options = Options {
+                spare_files: seed as usize % 3,
+                ..SMALL
+            };
+            model(seed, options);
         }
     }
 
-    fn model(seed: u64) {
+    fn model(seed: u64, options: Options) {
         struct Saved {
             id: SnapshotId,
             named: Vec<Named>,
         }
         let mut rng = StdRng::seed_from_u64(seed);
         let path = tempfile::tempdir().unwrap();
-        let mut store = create(path.path());
+        let dir = TierDir::create(path.path()).unwrap();
+        let mut store = DiskStore::new(dir, options, |_| true).unwrap();
         let mut live: BTreeMap<u32, (u64, u32)> = BTreeMap::new();
         let mut saved: Vec<Saved> = Vec::new();
         let mut streams: Vec<(Resolved, Vec<Named>)> = Vec::new();
@@ -1442,7 +1708,7 @@ mod tests {
                     streams.clear();
                     drop(store);
                     let from = &saved[rng.gen_range(0..saved.len())];
-                    store = start(path.path(), Some(from.id)).unwrap();
+                    store = start_with(path.path(), options, Some(from.id)).unwrap();
                     bind_all(&store, &from.named);
                     let bound = from.named.iter();
                     live = bound.map(|&(id, _, key, len)| (id.0, (key, len))).collect();
@@ -1468,7 +1734,8 @@ mod tests {
         store.installed(last);
         until("the files go", || {
             let segments = names(path.path()).len() - 1;
-            segments <= 2 && store.stats().disk_bytes == file_bytes(path.path())
+            segments <= 2 + options.spare_files
+                && store.stats().disk_bytes == file_bytes(path.path())
         });
     }
 
@@ -1484,7 +1751,8 @@ mod tests {
         const KEYS: usize = 50;
         const { assert!(5 * 3 * KEYS as u64 * 1024 < SMALL.most_disk_bytes) };
         let path = tempfile::tempdir().unwrap();
-        let store = &create(path.path());
+        let dir = TierDir::create(path.path()).unwrap();
+        let store = &DiskStore::new(dir, WITH_SPARES, |_| true).unwrap();
         // What the engine has under its write gate: each key's record.
         let keys = &parking_lot::RwLock::new(BTreeMap::<u64, (ExtentId, u32)>::new());
         let stop = &std::sync::atomic::AtomicBool::new(false);
